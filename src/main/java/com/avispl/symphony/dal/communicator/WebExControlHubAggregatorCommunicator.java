@@ -89,11 +89,17 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         public ClientHttpResponse intercept(HttpRequest request, byte[] body, ClientHttpRequestExecution execution) throws IOException {
             ClientHttpResponse response = execution.execute(request, body);
             if (response.getStatusCode().value() == 429) {
-                // getFirst() instead of get(): HttpHeaders.get has different signatures in Spring 6 and 7
+                // getFirst() instead of get(): HttpHeaders.get has different signatures in Spring 6 and 7.
+                // Without a usable Retry-After header the response goes on as a regular 429 error
                 String retryAfterSeconds = response.getHeaders().getFirst("Retry-After");
                 if (retryAfterSeconds != null) {
-                    response.close();
-                    throw new RetryError(Long.parseLong(retryAfterSeconds));
+                    try {
+                        long retryAfter = Long.parseLong(retryAfterSeconds.trim());
+                        response.close();
+                        throw new RetryError(retryAfter);
+                    } catch (NumberFormatException e) {
+                        logger.warn("Unable to parse Retry-After header value: " + retryAfterSeconds);
+                    }
                 }
             }
             return response;
@@ -143,12 +149,7 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                         logDebugMessage("Fetching devices list.");
                         fetchDevicesList();
                     } catch (Exception e) {
-                        logger.error("Error occurred during device list retrieval: " + e.getMessage() + " with cause: " + e.getCause().getMessage(), e);
-                        if (e instanceof CommandFailureException) {
-                            saveActiveErrors(((CommandFailureException) e).getStatusCode(), e.getMessage());
-                        } else if (e instanceof FailedLoginException) {
-                            saveActiveErrors(401, e.getMessage());
-                        }
+                        logger.error("Error occurred during device list retrieval: " + ExceptionUtils.getRootCauseMessage(e), e);
                     }
 
                     if (!inProgress) {
@@ -183,17 +184,8 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                             devicesExecutionPool.add(executorService.submit(() -> {
                                 try {
                                     requestDeviceStatus(aggregatedDevice);
-                                    cleanupActiveErrors();
                                 } catch (Exception e) {
                                     logger.error(String.format("Exception during WebEx device '%s' status data processing.", aggregatedDevice.getDeviceName()), e);
-                                    if (e instanceof CommandFailureException) {
-                                        int statusCode = ((CommandFailureException) e).getStatusCode();
-                                        if (statusCode != 404 && statusCode != 403) {
-                                            saveActiveErrors(statusCode, e.getMessage());
-                                        }
-                                    } else if (e instanceof FailedLoginException) {
-                                        saveActiveErrors(401, e.getMessage());
-                                    }
                                 }
                             }));
                         }
@@ -201,17 +193,8 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                             devicesExecutionPool.add(executorService.submit(() -> {
                                 try {
                                     requestDeviceConfiguration(aggregatedDevice);
-                                    cleanupActiveErrors();
                                 } catch (Exception e) {
                                     logger.error(String.format("Exception during WebEx device '%s' configuration data processing.", aggregatedDevice.getDeviceName()), e);
-                                    if (e instanceof CommandFailureException) {
-                                        int statusCode = ((CommandFailureException) e).getStatusCode();
-                                        if (statusCode != 404 && statusCode != 403) {
-                                            saveActiveErrors(statusCode, e.getMessage());
-                                        }
-                                    } else if (e instanceof FailedLoginException) {
-                                        saveActiveErrors(401, e.getMessage());
-                                    }
                                 }
                             }));
                         }
@@ -227,7 +210,17 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                             }
                         }
                         devicesExecutionPool.removeIf(Future::isDone);
-                    } while (!devicesExecutionPool.isEmpty());
+                        // With a large fleet a details cycle is paced by the request budget and can take an hour or more;
+                        // keep the devices list (online state, errors, software) fresh in the meantime.
+                        // fetchDevicesList is a no-op while in its deviceMetaDataRetrievalTimeout cooldown.
+                        if (inProgress && !devicesExecutionPool.isEmpty()) {
+                            try {
+                                fetchDevicesList();
+                            } catch (Exception e) {
+                                logger.error("Error occurred during device list retrieval: " + ExceptionUtils.getRootCauseMessage(e), e);
+                            }
+                        }
+                    } while (inProgress && !devicesExecutionPool.isEmpty());
 
                     // We don't want to fetch devices statuses too often, so by default it's currentTime + 60s
                     // otherwise - the variable is reset by the retrieveMultipleStatistics() call, which
@@ -306,9 +299,42 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     private boolean includeConfigurationUpdates = true;
 
     /**
-     *
+     * Number of devices requested per devices list page (WebEx API max parameter)
      * */
-    private int deviceRetrievalPageSize = 100;
+    private int deviceRetrievalPageSize = 1000;
+
+    /**
+     * Upper limit of the WebEx API max parameter for the devices list
+     * */
+    private static final int MAX_DEVICE_RETRIEVAL_PAGE_SIZE = 1000;
+
+    /**
+     * Whether the last devices list retrieval collected every page
+     * */
+    private volatile boolean deviceListComplete = true;
+
+    /**
+     * WebEx API requests per minute the adapter allows itself, shared by all collection threads.
+     * WebEx documents ~300 requests per minute per user for most REST APIs; the default leaves headroom,
+     * so that 429s arriving below the nominal limit (enforced per server) stay rare: a request already in
+     * flight when a 429 arrives lands inside its Retry-After window. 0 or less disables pacing.
+     * */
+    private int requestsPerMinute = 235;
+
+    /**
+     * Paces all GET requests to {@link #requestsPerMinute} and pauses them all on 429 responses
+     * */
+    private final RequestRateLimiter requestRateLimiter = new RequestRateLimiter(requestsPerMinute);
+
+    /**
+     * Pause applied when a 429 response comes without a Retry-After header
+     * */
+    private static final long DEFAULT_RETRY_AFTER_SECONDS = 5;
+
+    /**
+     * Devices that report no configurations (e.g. phones) are asked again only after this period
+     * */
+    private static final long NO_CONFIGURATION_RETRY_PERIOD = 24 * 60 * 60 * 1000L;
 
     /**
      * Total retry attempts for data retrieval
@@ -340,7 +366,9 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     private long deviceMetaDataRetrievalTimeout = 60 * 1000 * 5;
 
     /**
-     * Device configuration retrieval timeout. The general devices list is retrieved once during this time period.
+     * Device configuration retrieval timeout. Each device's configuration is retrieved once during this time period.
+     * For large fleets set it high (e.g. 1 hour): configurations rarely change and cost one request per device,
+     * and changes made through the adapter's controls are applied to the cache right away.
      */
     private long deviceConfigurationRetrievalTimeout = 60 * 1000 / 2;
 
@@ -393,11 +421,16 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
      * */
     private Long lastMonitoringCycleDuration = 1L;
 
-    private int lastErrorCode = 0;
-    private String lastErrorMessage;
+    /**
+     * Message of the credential rejection reported by the WebEx API: HTTP 401 that persists after a token refresh,
+     * a rejected token refresh, or HTTP 403 on the devices list. Null while the credentials are accepted.
+     * {@link #retrieveMultipleStatistics()} throws {@link FailedLoginException} while it is set; any successful
+     * API response clears it.
+     * */
+    private volatile String authenticationFailure;
 
     private String refreshToken; // The refresh token is ever lasting
-    private String accessToken;
+    private volatile String accessToken;
     private long adapterInitializationTimestamp;
 
     private AggregatedDeviceProcessor aggregatedDeviceProcessor;
@@ -457,9 +490,6 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         aggregatedDeviceProcessor = new AggregatedDeviceProcessor(mapping);
         adapterProperties = new Properties();
         adapterProperties.load(getClass().getResourceAsStream("/version.properties"));
-
-        executorService = Executors.newFixedThreadPool(executorServiceThreadCount);
-        executorService.submit(deviceDataLoader = new WebExControlHubDeviceDataLoader());
     }
 
     /**
@@ -665,6 +695,25 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     }
 
     /**
+     * Retrieves {@link #requestsPerMinute}
+     *
+     * @return value of {@link #requestsPerMinute}
+     */
+    public int getRequestsPerMinute() {
+        return requestsPerMinute;
+    }
+
+    /**
+     * Sets {@link #requestsPerMinute} value
+     *
+     * @param requestsPerMinute new value of {@link #requestsPerMinute}, 0 or less disables pacing
+     */
+    public void setRequestsPerMinute(int requestsPerMinute) {
+        this.requestsPerMinute = requestsPerMinute;
+        requestRateLimiter.setRequestsPerMinute(requestsPerMinute);
+    }
+
+    /**
      * Retrieves {@link #requestRetryAttempts}
      *
      * @return value of {@link #requestRetryAttempts}
@@ -742,9 +791,20 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         adapterInitializationTimestamp = currentTimestamp;
         validRetrieveStatisticsTimestamp = System.currentTimeMillis();
         validDeviceMetaDataRetrievalPeriodTimestamp = currentTimestamp;
+        nextDevicesCollectionIterationTimestamp = 0L;
+        deviceListComplete = true;
 
         setBaseUri("v1");
         super.internalInit();
+
+        // Started here rather than in the constructor: internalDestroy() shuts the executor down,
+        // so a destroy followed by init must start collection again
+        if (executorService == null) {
+            executorService = Executors.newFixedThreadPool(executorServiceThreadCount);
+        }
+        if (deviceDataLoader == null) {
+            executorService.submit(deviceDataLoader = new WebExControlHubDeviceDataLoader());
+        }
     }
 
     @Override
@@ -762,6 +822,8 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
             devicesExecutionPool.forEach(future -> future.cancel(true));
             devicesExecutionPool.clear();
             aggregatedDevices.clear();
+            validDeviceConfigurationRetrievalPeriodTimestamps.clear();
+            validDeviceStatusRetrievalPeriodTimestamps.clear();
 
             availablePropertyGroups.clear();
             controllablePropertiesToConfigurationNames.clear();
@@ -822,14 +884,30 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         Map<String, Object> configurationMap = new HashMap<>();
         configurationMap.put("op", "replace");
         configurationMap.put("path", configName + "/sources/configured/value");
+        Object newValue;
         if (value instanceof Number) {
-            configurationMap.put("value", Integer.parseInt(String.format("%.0f", value)));
+            newValue = Integer.parseInt(String.format("%.0f", value));
         } else {
-            configurationMap.put("value", String.valueOf(value));
+            newValue = String.valueOf(value);
         }
+        configurationMap.put("value", newValue);
 
-        JsonNode response = doPatch(Constants.URL.DEVICE_CONFIGURATIONS + deviceId, Collections.singletonList(configurationMap), JsonNode.class);
+        JsonNode response = doPatchWithTokenRefresh(Constants.URL.DEVICE_CONFIGURATIONS + deviceId, Collections.singletonList(configurationMap));
         response.asText();
+
+        // Configurations are re-read rarely (deviceConfigurationRetrievalTimeout), so reflect the change in the cache now
+        AggregatedDevice aggregatedDevice = aggregatedDevices.get(deviceId);
+        if (aggregatedDevice != null) {
+            String newValueText = String.valueOf(newValue);
+            aggregatedDevice.getProperties().put(propertyName, newValueText);
+            List<AdvancedControllableProperty> controls = aggregatedDevice.getControllableProperties();
+            if (controls != null) {
+                controls.stream().filter(control -> propertyName.equals(control.getName())).forEach(control -> {
+                    control.setValue(newValue);
+                    control.setTimestamp(new Date());
+                });
+            }
+        }
     }
 
     @Override
@@ -869,19 +947,13 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
 
     @Override
     public List<AggregatedDevice> retrieveMultipleStatistics() throws FailedLoginException {
-        if (lastErrorCode != 0 && (lastErrorCode == 401 || lastErrorCode == 403)) {
-                throw new FailedLoginException("Failed login while retrieving devices list: " + lastErrorMessage);
-            }
-
+        // Only reads the cache: the devices list is collected by deviceDataLoader, which this call keeps active.
+        // Fetching the list here would block Symphony until every page is retrieved (minutes for large fleets).
+        // Credential rejections recorded by the loader are reported here.
         updateValidRetrieveStatisticsTimestamp();
-        if (aggregatedDevices.isEmpty() && !devicePaused) {
-            try {
-                fetchDevicesList();
-            } catch (FailedLoginException e) {
-                throw e;
-            } catch (Exception e) {
-                logger.warn("Unable to fetch devices list during retrieveMultipleStatistics", e);
-            }
+        String failure = authenticationFailure;
+        if (failure != null) {
+            throw new FailedLoginException(failure);
         }
         aggregatedDevices.values().forEach(aggregatedDevice -> aggregatedDevice.setTimestamp(System.currentTimeMillis()));
         return new ArrayList<>(aggregatedDevices.values());
@@ -903,9 +975,12 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         validDeviceMetaDataRetrievalPeriodTimestamp = currentTimestamp + deviceMetaDataRetrievalTimeout;
         List<AggregatedDevice> aggregatedDevicesList = listWebExDevices();
 
-        //If device is not in the list, provided by the server anymore - remove it from the cache
-        List<String> collectedDeviceIds = aggregatedDevicesList.stream().map(AggregatedDevice::getDeviceId).collect(toList());
-        aggregatedDevices.keySet().removeIf(deviceId -> !collectedDeviceIds.contains(deviceId));
+        //If device is not in the list, provided by the server anymore - remove it from the cache.
+        //Skipped when the listing stopped early, otherwise devices on the missing pages would be dropped.
+        if (deviceListComplete) {
+            Set<String> collectedDeviceIds = aggregatedDevicesList.stream().map(AggregatedDevice::getDeviceId).collect(Collectors.toSet());
+            aggregatedDevices.keySet().removeIf(deviceId -> !collectedDeviceIds.contains(deviceId));
+        }
 
         for(AggregatedDevice aggregatedDevice: aggregatedDevicesList) {
             String deviceId = aggregatedDevice.getDeviceId();
@@ -923,7 +998,6 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
             updateRebootControl(aggregatedDevices.get(deviceId));
         }
         logDebugMessage("Fetched devices list: " + aggregatedDevices);
-        cleanupActiveErrors();
     }
 
     @Override
@@ -938,8 +1012,22 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     }
 
     @Override
-    protected void authenticate() throws Exception {
+    protected synchronized void authenticate() throws Exception {
         generateAccessToken();
+    }
+
+    /**
+     * Return the current access token, generating one first if there is none.
+     * Synchronized so that parallel requests generate the token once.
+     *
+     * @return access token
+     * @throws Exception if token generation fails
+     * */
+    private synchronized String obtainAccessToken() throws Exception {
+        if (StringUtils.isNullOrEmpty(accessToken)) {
+            generateAccessToken();
+        }
+        return accessToken;
     }
 
     /**
@@ -962,10 +1050,7 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     @Override
     protected HttpHeaders putExtraRequestHeaders(HttpMethod httpMethod, String uri, HttpHeaders headers) throws Exception {
         if (!uri.contains("access_token")) {
-            if (StringUtils.isNullOrEmpty(accessToken)) {
-                authenticate();
-            }
-            headers.add(Constants.Headers.AUTHORIZATION, "Bearer " + accessToken);
+            headers.add(Constants.Headers.AUTHORIZATION, "Bearer " + obtainAccessToken());
         }
         if (httpMethod == HttpMethod.PATCH) {
             // set() replaces every existing value; HttpHeaders.remove has different signatures in Spring 6 and 7
@@ -1017,7 +1102,7 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         deviceListUrl.append("start=%d&max=%d");
 
         List<AggregatedDevice> extractedDevices = new ArrayList<>();
-        listWebExDevices(extractedDevices, deviceListUrl.toString(), 0);
+        deviceListComplete = listWebExDevices(extractedDevices, deviceListUrl.toString());
 
         extractedDevices.forEach(aggregatedDevice -> {
             configureAggregatedDeviceCatalogData(aggregatedDevice);
@@ -1028,50 +1113,47 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     }
 
     /**
-     * List WebEx devices, with pagination (start/max query string parameters). The method is called recursively
+     * List WebEx devices page by page, using the start (offset) and max (page size) query string parameters.
      *
      * @param aggregatedDevices list to add aggregated devices to
-     * @param baseUrl url to use for devices collection (with filters applied)
-     * @param start starting index for current request
+     * @param baseUrl url to use for devices collection (with filters applied), with start/max placeholders
+     * @return true if every page was retrieved, false if the listing stopped early because a page failed
      * */
-    private void listWebExDevices(List<AggregatedDevice> aggregatedDevices, String baseUrl, int start) throws Exception {
-        String url = String.format(baseUrl, start, start + deviceRetrievalPageSize);
-        JsonNode response = null;
-        int retries = 0;
-        while (retries++ < requestRetryAttempts) {
-            try {
-                response = doGetWithRetry(url);
-                break;
-            } catch (Exception e) {
-                Throwable rootCause = ExceptionUtils.getRootCause(e);
-                if (ExceptionUtils.hasCause(rootCause, RetryError.class)) {
-                    Long retryAfter = ((RetryError)rootCause).getRetryAfter();
-                    if (retryAfter != null) {
-                        TimeUnit.SECONDS.sleep(retryAfter);
-                        response = doGetWithRetry(url);
-                        continue;
-                    }
-                }
-                break;
+    private boolean listWebExDevices(List<AggregatedDevice> aggregatedDevices, String baseUrl) throws Exception {
+        int pageSize = Math.max(1, Math.min(deviceRetrievalPageSize, MAX_DEVICE_RETRIEVAL_PAGE_SIZE));
+        int start = 0;
+        while (true) {
+            String url = String.format(baseUrl, start, pageSize);
+            JsonNode response = requestDevicesPage(url);
+            if (response == null) {
+                logger.warn(String.format("Unable to retrieve WebEx devices page %s, the devices list is incomplete: %d devices collected",
+                        url, aggregatedDevices.size()));
+                return false;
             }
-        }
+            aggregatedDevices.addAll(aggregatedDeviceProcessor.extractDevices(response));
 
-        if (response == null) {
-            if (logger.isDebugEnabled()) {
-                logger.debug("Unable to retrieve device configuration details.");
+            // WebEx returns its own maximum when max is above it, so a page may hold fewer items than requested
+            // without being the last one: advance by the items actually returned and stop on an empty page.
+            int itemsReturned = response.at(Constants.Paths.ITEMS).size();
+            if (itemsReturned == 0) {
+                logDebugMessage("Last page of the output is reached, finishing collecting devices list");
+                return true;
             }
-            return;
+            start += itemsReturned;
         }
-        List<AggregatedDevice> extractedDevices = aggregatedDeviceProcessor.extractDevices(response);
-        aggregatedDevices.addAll(extractedDevices);
+    }
 
-        if (extractedDevices.size() < deviceRetrievalPageSize) {
-            if (logger.isDebugEnabled()) {
-                logger.debug("Last page of the output is reached, finishing collecting devices list");
-            }
-        } else {
-            listWebExDevices(aggregatedDevices, baseUrl, start + deviceRetrievalPageSize + 1);
-        }
+    /**
+     * Request one page of the devices list. 429 and Retry-After are handled by {@link #doGetWithRetry(String, boolean)};
+     * HTTP 401 and 403 on the devices list are credential rejections.
+     *
+     * @param url devices page url
+     * @return response body, or null if the page could not be retrieved
+     * @throws FailedLoginException if the credentials are rejected
+     * @throws Exception if interrupted while waiting for the request budget
+     * */
+    private JsonNode requestDevicesPage(String url) throws Exception {
+        return doGetWithRetry(url, true);
     }
 
     /**
@@ -1081,15 +1163,34 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
      * */
     private void generateAccessToken() throws Exception {
         if (authorizationMode == AuthorizationMode.INTEGRATION) {
+            if (StringUtils.isNullOrEmpty(getLogin()) || StringUtils.isNullOrEmpty(getPassword()) || StringUtils.isNullOrEmpty(refreshToken)) {
+                throw new FailedLoginException("Integration mode requires Login (client ID), Password (client secret) and refreshToken");
+            }
             Map<String, String> request = new HashMap<>();
             request.put("grant_type", "refresh_token");
             request.put("client_id", getLogin());
             request.put("client_secret", getPassword());
             request.put("refresh_token", refreshToken);
 
-            AuthorizationResponse response = doPost(Constants.URL.ACCESS_TOKEN_URL, request, AuthorizationResponse.class);
+            AuthorizationResponse response;
+            try {
+                response = doPost(Constants.URL.ACCESS_TOKEN_URL, request, AuthorizationResponse.class);
+            } catch (CommandFailureException e) {
+                int statusCode = e.getStatusCode();
+                if (statusCode == HttpStatus.BAD_REQUEST.value() || statusCode == HttpStatus.UNAUTHORIZED.value()
+                        || statusCode == HttpStatus.FORBIDDEN.value()) {
+                    throw new FailedLoginException(String.format("WebEx rejected the access token refresh with HTTP %d: %s", statusCode, e.getMessage()));
+                }
+                throw e;
+            }
+            if (response == null || StringUtils.isNullOrEmpty(response.getAccessToken())) {
+                throw new FailedLoginException("WebEx access token refresh returned no access token");
+            }
             accessToken = response.getAccessToken();
         } else if (authorizationMode == AuthorizationMode.BOT) {
+            if (StringUtils.isNullOrEmpty(getPassword())) {
+                throw new FailedLoginException("Bot mode requires the bot access token as Password");
+            }
             accessToken = getPassword();
         }
     }
@@ -1248,7 +1349,6 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                 isBaseControl(advancedControllableProperty.getName())).collect(toList());
 
         List<AdvancedControllableProperty> advancedControllableProperties = new ArrayList<>(baseControls);
-        aggregatedDevice.setControllableProperties(advancedControllableProperties);
 
         try {
             JsonNode response = doGetWithRetry(Constants.URL.DEVICE_CONFIGURATIONS + deviceId);
@@ -1258,10 +1358,16 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
                 }
                 return;
             }
+            aggregatedDevice.setControllableProperties(advancedControllableProperties);
             if (deviceProperties != null && !deviceProperties.isEmpty()) {
                 deviceProperties.keySet().removeIf(s -> s.contains(Constants.PropertyNames.CONFIGURATION_GROUP));
             }
             JsonNode array = response.at(Constants.Paths.ITEMS);
+            if (array.isEmpty()) {
+                // Device has no configurations (e.g. a phone) - don't spend the request budget on it every cycle
+                validDeviceConfigurationRetrievalPeriodTimestamps.put(deviceId, currentTimestamp + NO_CONFIGURATION_RETRY_PERIOD);
+                return;
+            }
             array.fieldNames().forEachRemaining(configPropertyName -> {
                 JsonNode configValues = array.get(configPropertyName);
                 String source = configValues.at(Constants.Paths.SOURCE).asText();
@@ -1703,7 +1809,7 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         request.put("path", "tags");
         request.put("value", Collections.singletonList(tag));
 
-        JsonNode response = doPatch(Constants.URL.DEVICE_TAGS + deviceId, Collections.singletonList(request), JsonNode.class);
+        JsonNode response = doPatchWithTokenRefresh(Constants.URL.DEVICE_TAGS + deviceId, Collections.singletonList(request));
         boolean success = String.valueOf(response.at(Constants.Paths.TAGS)).contains(tag);
         if (success) {
             Map<String, String> properties = aggregatedDevices.get(deviceId).getProperties();
@@ -1813,7 +1919,7 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
         request.put("op", "remove");
         request.put("path", "tags");
         request.put("value", "[]");
-        JsonNode response = doPatch(Constants.URL.DEVICE_TAGS + deviceId, Collections.singletonList(request), JsonNode.class);
+        JsonNode response = doPatchWithTokenRefresh(Constants.URL.DEVICE_TAGS + deviceId, Collections.singletonList(request));
         boolean success = response.at(Constants.Paths.TAGS).isEmpty();
         if (success) {
             Map<String, String> properties = aggregatedDevices.get(deviceId).getProperties();
@@ -1824,79 +1930,156 @@ public class WebExControlHubAggregatorCommunicator extends RestCommunicator impl
     }
 
     /**
-     * If addressed too frequently, WebEx API may respond with 429 code, meaning that the call rate per second was reached.
-     * Normally it would rarely happen due to the request rate limit, but when it does happen - adapter must retry the
-     * attempts of retrieving needed information.
-     * Wait timeout is set based on the Retry-After header value.
+     * Drops the access token that the WebEx API rejected, so the next request obtains a new one through
+     * {@link #authenticate()}. A token already replaced by another thread is kept.
+     *
+     * @param rejectedToken the access token sent with the rejected request
+     * @return true in Integration mode, where a new token can be requested; false in Bot mode
+     * */
+    private synchronized boolean invalidateAccessToken(String rejectedToken) {
+        if (authorizationMode != AuthorizationMode.INTEGRATION) {
+            return false;
+        }
+        if (Objects.equals(accessToken, rejectedToken)) {
+            accessToken = null;
+        }
+        return true;
+    }
+
+    /**
+     * Records a credential rejection, reported by {@link #retrieveMultipleStatistics()} until an API request succeeds.
+     *
+     * @param message description of the rejection
+     * */
+    private void saveAuthenticationFailure(String message) {
+        authenticationFailure = message;
+        logger.error("WebEx API rejected the credentials: " + message);
+    }
+
+    /**
+     * Clears the recorded credential rejection after a successful API response.
+     * */
+    private void clearAuthenticationFailure() {
+        authenticationFailure = null;
+    }
+
+    /**
+     * Sends a JSON Patch request. On HTTP 401 in Integration mode the access token is refreshed and the request is
+     * sent once more; a second rejection is recorded and rethrown.
+     *
+     * @param url endpoint to patch
+     * @param body JSON Patch operations
+     * @return response body
+     * @throws Exception if the request fails
+     * */
+    private JsonNode doPatchWithTokenRefresh(String url, Object body) throws Exception {
+        String token = accessToken;
+        try {
+            JsonNode response = doPatch(url, body, JsonNode.class);
+            clearAuthenticationFailure();
+            return response;
+        } catch (FailedLoginException e) {
+            if (!invalidateAccessToken(token)) {
+                saveAuthenticationFailure(e.getMessage());
+                throw e;
+            }
+        }
+        try {
+            JsonNode response = doPatch(url, body, JsonNode.class);
+            clearAuthenticationFailure();
+            return response;
+        } catch (FailedLoginException e) {
+            saveAuthenticationFailure(e.getMessage());
+            throw e;
+        }
+    }
+
+    /**
+     * Retrieves data from the WebEx API, see {@link #doGetWithRetry(String, boolean)}. HTTP 403 is treated as a
+     * resource the credentials cannot access.
      *
      * @param url to retrieve data from
-     * @return JsonNode response body
-     * @throws Exception if a communication error occurs
+     * @return JsonNode response body, or null if the request failed
+     * @throws Exception if the credentials are rejected
      */
-    private synchronized JsonNode doGetWithRetry(String url) throws Exception {
-        int retryAttempts = 0;
-        Exception lastError = null;
-        boolean criticalError = false;
-        while (retryAttempts++ < 10 && !devicePaused) {
+    private JsonNode doGetWithRetry(String url) throws Exception {
+        return doGetWithRetry(url, false);
+    }
+
+    /**
+     * Retrieves data from the WebEx API. Every request is paced by {@link #requestRateLimiter}, shared by all
+     * collection threads.
+     * <ul>
+     *     <li>HTTP 401: in Integration mode the access token is refreshed and the request is repeated once. A
+     *     rejection that persists, or a rejected token refresh, is recorded for {@link #retrieveMultipleStatistics()}
+     *     and thrown as {@link FailedLoginException}.</li>
+     *     <li>HTTP 403: recorded and thrown as {@link FailedLoginException} when {@code forbiddenIsLoginFailure} is
+     *     set, otherwise logged and answered with null.</li>
+     *     <li>HTTP 429: the Retry-After value (or {@link #DEFAULT_RETRY_AFTER_SECONDS} without one) pauses every
+     *     collection thread through the shared limiter, and the request is repeated, up to
+     *     {@link #requestRetryAttempts} attempts in total.</li>
+     *     <li>Any other error is logged and answered with null.</li>
+     * </ul>
+     * A successful response clears the recorded credential rejection.
+     *
+     * @param url to retrieve data from
+     * @param forbiddenIsLoginFailure true to report HTTP 403 as a credential rejection
+     * @return JsonNode response body, or null if the request failed
+     * @throws Exception if the credentials are rejected, or interrupted while waiting for the request budget
+     */
+    private JsonNode doGetWithRetry(String url, boolean forbiddenIsLoginFailure) throws Exception {
+        int attempts = Math.max(requestRetryAttempts, 1);
+        boolean tokenRefreshed = false;
+        boolean rateLimited = false;
+        for (int attempt = 0; attempt < attempts && !devicePaused; attempt++) {
+            requestRateLimiter.acquire();
+            String token = accessToken;
             try {
-                return doGet(url, JsonNode.class);
+                JsonNode response = doGet(url, JsonNode.class);
+                clearAuthenticationFailure();
+                return response;
+            } catch (FailedLoginException e) {
+                if (!tokenRefreshed && invalidateAccessToken(token)) {
+                    tokenRefreshed = true;
+                    logDebugMessage(String.format("WebEx API answered HTTP 401 for %s, refreshing the access token", url));
+                    continue;
+                }
+                saveAuthenticationFailure(e.getMessage());
+                throw e;
             } catch (CommandFailureException e) {
-                lastError = e;
-                if (e.getStatusCode() != 429) {
-                    // Might be 401, 403 or any other error code here so the code will just get stuck
-                    // cycling this failed request until it's fixed. So we need to skip this scenario.
-                    criticalError = true;
-                    logger.error(String.format("WebEx API error %s while retrieving %s data", e.getStatusCode(), url), e);
-                    break;
+                int statusCode = e.getStatusCode();
+                if (statusCode == HttpStatus.TOO_MANY_REQUESTS.value()) {
+                    // 429 without a usable Retry-After header
+                    rateLimited = true;
+                    requestRateLimiter.pause(DEFAULT_RETRY_AFTER_SECONDS);
+                    continue;
                 }
+                if (statusCode == HttpStatus.FORBIDDEN.value() && forbiddenIsLoginFailure) {
+                    String message = String.format("WebEx API answered HTTP 403 for %s: %s", url, e.getMessage());
+                    saveAuthenticationFailure(message);
+                    throw new FailedLoginException(message);
+                }
+                logger.error(String.format("WebEx API error %s while retrieving %s data", statusCode, url), e);
+                return null;
             } catch (Exception e) {
-                Throwable rootCause = ExceptionUtils.getRootCause(e);
-                if (ExceptionUtils.hasCause(rootCause, RetryError.class)) {
-                    throw e;
+                int retryErrorIndex = ExceptionUtils.indexOfType(e, RetryError.class);
+                if (retryErrorIndex >= 0) {
+                    rateLimited = true;
+                    Long retryAfter = ((RetryError) ExceptionUtils.getThrowableList(e).get(retryErrorIndex)).getRetryAfter();
+                    logDebugMessage(String.format("WebEx API rate limit reached, pausing requests for %s seconds", retryAfter));
+                    requestRateLimiter.pause(retryAfter != null ? retryAfter : DEFAULT_RETRY_AFTER_SECONDS);
+                    continue;
                 }
-                lastError = e;
-                // if service is running, log error
                 if (!devicePaused) {
-                    criticalError = true;
                     logger.error(String.format("WebEx API error while retrieving %s data", url), e);
                 }
-                break;
+                return null;
             }
         }
-
-        if (retryAttempts == 10 && !devicePaused || criticalError) {
-            // if we got here, all 10 attempts failed, or this is a login error that doesn't imply retry attempts
-            if (lastError instanceof CommandFailureException) {
-                int code = ((CommandFailureException)lastError).getStatusCode();
-                if (code == HttpStatus.UNAUTHORIZED.value() || code == HttpStatus.FORBIDDEN.value()) {
-                    saveActiveErrors(code, lastError.getMessage());
-                    return null;
-                }
-                saveActiveErrors(code, lastError.getMessage());
-            } else if (lastError instanceof FailedLoginException) {
-                saveActiveErrors(401, lastError.getMessage());
-                return null;
-            } else {
-                saveActiveErrors(0, "Unknown Error");
-            }
+        if (rateLimited && !devicePaused) {
+            logger.warn(String.format("WebEx API rate limit: %s still answered 429 after %d attempts", url, attempts));
         }
         return null;
-    }
-
-    /**
-     * Cleanup any active error, that was previously saved
-     * */
-    private void cleanupActiveErrors() {
-        lastErrorCode = 0;
-        lastErrorMessage = null;
-    }
-
-    /**
-     * Save an error that must be propagated to the UI
-     * */
-    private void saveActiveErrors(int errorCode, String message) {
-        lastErrorCode = errorCode;
-        lastErrorMessage = message;
     }
 
     /**
